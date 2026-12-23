@@ -1,72 +1,90 @@
-from fastapi import FastAPI, Request
-from pydantic import BaseModel
-from transformers import T5ForConditionalGeneration, T5Tokenizer
-import torch
-import re 
-from fastapi.templating import Jinja2Templates # UI
-from fastapi.responses import HTMLResponse
-from fastapi.staticfiles import StaticFiles
+"""Text Summarizer — Streamlit app using a T5 transformer.
 
-app = FastAPI(title="Text Summarizer App", description="Text Summarization using T5", version="1.0")
+Paste long text/dialogue and get a concise summary. The model loads
+lazily and is cached, so the page renders instantly and the first
+summarization triggers the one-time model download.
+"""
 
-model = T5ForConditionalGeneration.from_pretrained("./saved_summary_model")
-tokenizer = T5Tokenizer.from_pretrained("./saved_summary_model")
+import re
 
-# device
-if torch.backends.mps.is_available():
-    device = torch.device("mps")
-elif torch.cuda.is_availanle():
-    device = torch.device("cuda")
-else:
-    device = torch.device("cpu")
+import streamlit as st
 
-model.to(device)
+MODEL_NAME = "t5-small"  # public checkpoint; local fine-tuned weights can replace this
 
-templates = Jinja2Templates(directory=".")
 
-class DialogueInput(BaseModel):
-    dialogue: str
+def clean_data(text: str) -> str:
+    text = re.sub(r"\r\n", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    text = re.sub(r"<.*?>", " ", text)
+    return text.strip().lower()
 
-def clean_data(text):
-    text = re.sub(r"\r\n", " ", text) # lines
-    text = re.sub(r"\s+", " ", text) # spaces
-    text = re.sub(r"<.*?>", " ", text) # html tags <p> <h1>
-    text = text.strip().lower()
-    return text
 
-def summarize_dialogue(dialogue : str) -> str:
-    dialogue = clean_data(dialogue) # clean
+@st.cache_resource(show_spinner="Loading summarization model (first run only)...")
+def load_model():
+    import torch
+    from transformers import T5ForConditionalGeneration, T5Tokenizer
 
-    # tokenize
+    tokenizer = T5Tokenizer.from_pretrained(MODEL_NAME)
+    model = T5ForConditionalGeneration.from_pretrained(MODEL_NAME)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model.to(device)
+    model.eval()
+    return tokenizer, model, device
+
+
+def summarize_dialogue(dialogue: str, max_length: int = 150) -> str:
+    import torch
+
+    tokenizer, model, device = load_model()
+    text = "summarize: " + clean_data(dialogue)
     inputs = tokenizer(
-        dialogue,
+        text,
         padding="max_length",
         max_length=512,
         truncation=True,
-        return_tensors="pt"
+        return_tensors="pt",
     ).to(device)
+    with torch.no_grad():
+        targets = model.generate(
+            input_ids=inputs["input_ids"],
+            attention_mask=inputs["attention_mask"],
+            max_length=max_length,
+            num_beams=4,
+            early_stopping=True,
+        )
+    return tokenizer.decode(targets[0], skip_special_tokens=True)
 
-    # generate the summary => token ids
-    model.to(device)
-    targets = model.generate(
-        input_ids=inputs["input_ids"],
-        attention_mask=inputs["attention_mask"],
-        max_length=150,
-        num_beams=4,
-        early_stopping=True
+
+def main() -> None:
+    st.set_page_config(page_title="Text Summarizer", page_icon="📝")
+    st.title("📝 Text Summarizer")
+    st.subheader("using Hugging Face Transformer (T5)")
+    st.write("Write or paste your content below for quick summarization.")
+
+    dialogue = st.text_area(
+        "Enter your content here...",
+        height=200,
+        placeholder="Paste a long paragraph, article, or dialogue...",
     )
-    
-    # decoded our output
-    summary = tokenizer.decode(targets[0], skip_special_tokens=True) # EOS, SEP
-    return summary
+    max_length = st.slider("Summary length (max tokens)", 40, 250, 150)
+
+    if st.button("Summarize", type="primary"):
+        if not dialogue.strip():
+            st.warning("Please enter some text first.")
+            return
+        with st.spinner("Processing..."):
+            try:
+                summary = summarize_dialogue(dialogue, max_length=max_length)
+            except Exception as exc:  # never crash the page on model errors
+                st.error(f"Summarization failed: {exc.__class__.__name__}: {exc}")
+                return
+        st.subheader("Content Summary")
+        st.success(summary)
+        st.caption(
+            f"Original: {len(dialogue.split())} words → "
+            f"Summary: {len(summary.split())} words"
+        )
 
 
-# API endpoints
-@app.post("/summarize/")
-async def summarize(dialogue_input: DialogueInput):
-    summary = summarize_dialogue(dialogue_input.dialogue)
-    return {"summary": summary}
-
-@app.get("/", response_class=HTMLResponse)
-async def home(request: Request):
-    return templates.TemplateResponse("index.html", {"request": request})
+if __name__ == "__main__":
+    main()
